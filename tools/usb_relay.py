@@ -20,18 +20,26 @@ Run on Windows (it needs the COM port):
 
 The relay owns the port while it runs: close the Web Serial page and any serial
 monitor first, or opening the port fails with "Access is denied".
+
+``--ui-port`` serves a small page that shows the link state and switches which
+gateway the board talks to (for example Hermes on 8765 and DSH on 8766). The
+port can only be held by one program, so the switch happens inside this process:
+it closes the websocket, tells the device to reconnect, and dials the new target.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+import http.server
 import json
 import logging
 import os
 import signal
 import subprocess
 import sys
+import threading
 import time
+import urllib.parse
 
 LOG = logging.getLogger("relay")
 
@@ -68,6 +76,8 @@ PORT_MISSING_HINT_S = 120.0
 PNP_SNAPSHOT_S = 180.0
 WS_PATH_DEFAULT = "/gadget"
 SUB_DEFAULT = "hermes-gadget.v1"
+# The control page offers these unless --ui-preset replaces them.
+UI_PRESETS_DEFAULT = "hermes=ws://127.0.0.1:8765,dsh=ws://127.0.0.1:8766"
 
 
 def reopen_delay(attempt: int) -> float:
@@ -192,6 +202,12 @@ class Relay:
         self.last_tx = time.monotonic()
         self.last_device = time.monotonic()  # last byte read from the board
         self.write_lock = asyncio.Lock()
+        # The gateway the board is bridged to. Mutable so the control page can change it
+        # while the port stays open; --target is only the starting value.
+        self.target = args.target.rstrip("/")
+        self.switch_lock = asyncio.Lock()
+        self.connect_lock = asyncio.Lock()
+        self.loop: asyncio.AbstractEventLoop | None = None
         self.reopen_attempts = 0             # consecutive failed opens since the port was last up
         self.reopen_since: float | None = None
         self.port_missing_hinted = False
@@ -338,13 +354,22 @@ class Relay:
 
     # ---- websocket --------------------------------------------------------
     async def connect_ws(self) -> bool:
+        # One dial at a time. A switch and the device's own reconnect can race, and two live
+        # sockets would split the same frames between them: the device sees a half handshake,
+        # the server counts one dead connection.
+        async with self.connect_lock:
+            return await self._connect_ws()
+
+    async def _connect_ws(self) -> bool:
         from websockets.asyncio.client import connect
 
         if not self.hello:
             return False
+        if self.ws is not None:
+            await self.drop_ws("redialling")
         path = self.hello.get("path") or self.args.path
         sub = self.hello.get("sub") or SUB_DEFAULT
-        url = self.args.target.rstrip("/") + path
+        url = self.target + path
         # A gateway restart takes the plugin off 8765 for half a minute or more, and the board
         # cannot retry on its own: giving up after 6 s left it offline until someone replugged
         # the USB cable. Keep trying across a whole restart.
@@ -375,6 +400,36 @@ class Relay:
             except Exception:  # noqa: BLE001
                 pass
             self.ws = None
+
+    async def switch_target(self, target: str) -> tuple[bool, str]:
+        """Point the board at another gateway without letting go of the serial port.
+
+        The device only dials after a hello frame, and a fresh hello clears a half-open link,
+        so the switch tells the device the link closed and lets it reconnect on its own. If it
+        does not come back with a hello, dial the new target here instead of waiting.
+        """
+        target = target.rstrip("/")
+        if not target.startswith(("ws://", "wss://")):
+            return False, "target must start with ws:// or wss://"
+        async with self.switch_lock:
+            old = self.target
+            if target == old and self.ws is not None:
+                return True, f"already on {target}"
+            self.target = target
+            LOG.info("target switched: %s -> %s", old, target)
+            await self.drop_ws("target switched")
+            if not self.hello:
+                return True, f"target set to {target}; waiting for the device hello"
+            await self.write_frame(T_CLOSE)  # the device reopens its link with a new hello
+            # Let the device come back on its own: it dials right after the close, and its hello
+            # is what starts the new socket. Dialling here as well is what produced two links.
+            for _ in range(60):
+                await asyncio.sleep(0.1)
+                if self.ws is not None:
+                    return True, f"target switched to {target}"
+            LOG.warning("the device did not re-dial within 6 s; dialling %s here", target)
+            await self.connect_ws()
+            return True, f"target switched to {target}"
 
     # ---- pumps ------------------------------------------------------------
     async def serial_reader(self) -> None:
@@ -470,6 +525,7 @@ class Relay:
                 await self.write_frame(T_PING)
 
     async def run(self) -> int:
+        self.loop = asyncio.get_running_loop()
         # Wait for the board instead of exiting: a pulled cable or a wedged USB side
         # should cost a retry, not a restart someone has to notice.
         while True:
@@ -480,6 +536,10 @@ class Relay:
                 await self.wait_before_reopen("waiting for the board", exc)
         self.reopen_attempts, self.reopen_since, self.port_missing_hinted = 0, None, False
         self.pnp_snapshot_taken = False
+        panel = None
+        if self.args.ui_port:
+            panel = RelayPanel(self, self.args.ui_port, self.args.ui_preset)
+            panel.start()
         tasks = [asyncio.create_task(self.serial_reader(), name="serial"),
                  asyncio.create_task(self.ws_reader(), name="ws"),
                  asyncio.create_task(self.watchdog(), name="watchdog")]
@@ -496,11 +556,200 @@ class Relay:
             pass
         for task in tasks:
             task.cancel()
+        if panel is not None:
+            panel.stop()
         await self.drop_ws("relay stopping")
         if self.ser:
             self.ser.close()
         LOG.info("relay stopped")
         return 0
+
+
+def parse_presets(spec: str) -> list[dict]:
+    """``hermes=ws://a,dsh=ws://b`` -> [{"label": ..., "url": ...}] for the control page."""
+    out = []
+    for part in (spec or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        label, _, url = part.partition("=")
+        if not url:
+            continue
+        out.append({"label": label.strip() or url.strip(), "url": url.strip().rstrip("/")})
+    return out
+
+
+class RelayPanel:
+    """A one-page control panel served beside the relay.
+
+    http.server blocks, so the page runs on its own thread and hands switches back to the
+    relay's event loop: the serial port stays where it is, and only the websocket is redialled.
+    """
+
+    def __init__(self, relay: Relay, port: int, presets: str) -> None:
+        self.relay = relay
+        self.presets = parse_presets(presets)
+        panel = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):  # the console stays for relay events
+                LOG.debug("panel: " + fmt, *args)
+
+            def _send(self, code: int, body: str, ctype: str = "application/json; charset=utf-8"):
+                data = body.encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):  # noqa: N802 - BaseHTTPRequestHandler names its hooks this way
+                path = urllib.parse.urlparse(self.path).path
+                if path in ("/", "/index.html"):
+                    return self._send(200, panel.page(), "text/html; charset=utf-8")
+                if path == "/status":
+                    return self._send(200, json.dumps(panel.status(), ensure_ascii=False))
+                self._send(404, json.dumps({"ok": False, "error": "not found"}))
+
+            def do_POST(self):  # noqa: N802 - same
+                if urllib.parse.urlparse(self.path).path != "/switch":
+                    return self._send(404, json.dumps({"ok": False, "error": "not found"}))
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length).decode("utf-8", "replace") if length else ""
+                fields = urllib.parse.parse_qs(raw)
+                target = (fields.get("target") or [""])[0].strip()
+                ok, message = panel.request_switch(target)
+                self._send(200 if ok else 400,
+                           json.dumps({"ok": ok, "message": message}, ensure_ascii=False))
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, name="panel", daemon=True)
+
+    def start(self) -> None:
+        self.thread.start()
+        LOG.info("control page on http://127.0.0.1:%d/", self.httpd.server_address[1])
+
+    def stop(self) -> None:
+        try:
+            self.httpd.shutdown()
+        except Exception:  # noqa: BLE001 - the process is going away anyway
+            pass
+
+    def request_switch(self, target: str) -> tuple[bool, str]:
+        """Validate here, then let the event loop do the switch: the port belongs to it."""
+        if not target:
+            return False, "no target given"
+        if not target.startswith(("ws://", "wss://")):
+            return False, "target must start with ws:// or wss://"
+        loop = self.relay.loop
+        if loop is None:
+            return False, "the relay is not running yet"
+        if target.rstrip("/") == self.relay.target and self.relay.ws is not None:
+            return True, "already there"
+        asyncio.run_coroutine_threadsafe(self.relay.switch_target(target), loop)
+        LOG.info("control page asked for %s", target)
+        return True, f"switching to {target}"
+
+    def status(self) -> dict:
+        relay = self.relay
+        hello = relay.hello or {}
+        return {
+            "ok": True,
+            "target": relay.target,
+            "ws": "connected" if relay.ws is not None else "offline",
+            "serial": "open" if relay.ser is not None else "closed",
+            "path": hello.get("path") or "",
+            "presets": self.presets,
+        }
+
+    def page(self) -> str:
+        presets = json.dumps(self.presets, ensure_ascii=False)
+        return _PAGE.replace("__PRESETS__", presets)
+
+
+_PAGE = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>小墨接入选择</title>
+<style>
+ :root { color-scheme: light dark; }
+ body { font: 15px/1.5 system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
+        margin: 0; padding: 28px 20px; max-width: 620px; margin-inline: auto; }
+ h1 { font-size: 19px; margin: 0 0 4px; }
+ p.sub { margin: 0 0 20px; opacity: .6; font-size: 13px; }
+ dl { display: grid; grid-template-columns: 6em 1fr; gap: 6px 12px; margin: 0 0 22px;
+      padding: 14px 16px; border: 1px solid #8883; border-radius: 10px; }
+ dt { opacity: .6; font-size: 13px; }
+ dd { margin: 0; font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
+ .ok { color: #1a7f37; } .off { color: #b42318; }
+ .btns { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 18px; }
+ button { font: inherit; padding: 9px 18px; border-radius: 8px; border: 1px solid #8886;
+          background: #8881; cursor: pointer; }
+ button:hover { background: #8882; }
+ button.cur { border-color: #1a7f37; font-weight: 600; }
+ form { display: flex; gap: 8px; }
+ input { font: inherit; flex: 1; padding: 8px 10px; border-radius: 8px; border: 1px solid #8886;
+         background: transparent; }
+ #msg { margin-top: 16px; font-size: 13px; min-height: 1.5em; opacity: .8; }
+</style></head>
+<body>
+<h1>小墨接入选择</h1>
+<p class="sub">切换只动 websocket，串口不释放；板子会自己重连一次。</p>
+<dl>
+  <dt>当前目标</dt><dd id="target">—</dd>
+  <dt>网关链路</dt><dd id="ws">—</dd>
+  <dt>串口</dt><dd id="serial">—</dd>
+  <dt>会话路径</dt><dd id="path">—</dd>
+</dl>
+<div class="btns" id="btns"></div>
+<form id="custom">
+  <input id="url" placeholder="ws://127.0.0.1:8766" spellcheck="false">
+  <button type="submit">连到它</button>
+</form>
+<div id="msg"></div>
+<script>
+const PRESETS = __PRESETS__;
+const $ = (id) => document.getElementById(id);
+function paint(s) {
+  $('target').textContent = s.target;
+  $('ws').textContent = s.ws === 'connected' ? '已连接' : '断开';
+  $('ws').className = s.ws === 'connected' ? 'ok' : 'off';
+  $('serial').textContent = s.serial === 'open' ? '占用中' : '未打开';
+  $('serial').className = s.serial === 'open' ? 'ok' : 'off';
+  $('path').textContent = s.path || '（等设备 hello）';
+  for (const b of $('btns').querySelectorAll('button')) {
+    b.className = b.dataset.url === s.target ? 'cur' : '';
+  }
+}
+async function poll() {
+  try { paint(await (await fetch('/status')).json()); }
+  catch (e) { $('msg').textContent = '面板连不上 relay：' + e.message; }
+}
+function say(t) { $('msg').textContent = t; }
+async function go(url) {
+  say('切换中…');
+  const body = new URLSearchParams({ target: url });
+  try {
+    const r = await (await fetch('/switch', { method: 'POST', body })).json();
+    say(r.message || (r.ok ? '已切换' : '失败'));
+  } catch (e) { say('切换失败：' + e.message); }
+  setTimeout(poll, 800);
+}
+for (const p of PRESETS) {
+  const b = document.createElement('button');
+  b.textContent = p.label;
+  b.dataset.url = p.url;
+  b.title = p.url;
+  b.onclick = () => go(p.url);
+  $('btns').appendChild(b);
+}
+$('custom').onsubmit = (e) => { e.preventDefault(); go($('url').value.trim()); };
+poll();
+setInterval(poll, 2000);
+</script>
+</body></html>
+"""
 
 
 def selftest() -> int:
@@ -562,6 +811,10 @@ def parse_args(argv=None):
                         help="pulse RTS on start; on the Movecall Moji this leaves the "
                              "board silent, so the default connects to a running device")
     parser.add_argument("--selftest", action="store_true", help="run the offline checks and exit")
+    parser.add_argument("--ui-port", type=int, default=0,
+                        help="serve a control page on 127.0.0.1:<port> that switches the gateway")
+    parser.add_argument("--ui-preset", default=UI_PRESETS_DEFAULT,
+                        help="comma-separated label=url buttons for the control page")
     return parser.parse_args(argv)
 
 

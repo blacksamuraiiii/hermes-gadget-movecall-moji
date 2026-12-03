@@ -1,6 +1,7 @@
 # Start the USB relay that carries a gadget's link on COM5 - no console window.
 # Idempotent: prints "relay already running (pid N)" when one is up, so the plugin
 # can start it on every gateway start without stacking copies.
+# The control page on http://127.0.0.1:8770/ switches which gateway the board talks to.
 $ErrorActionPreference = 'Stop'
 # Everything is derived from this script's own location plus the relay interpreter:
 #   RELAY_PYTHONW  full path to pythonw.exe of the env that has pyserial+websockets
@@ -33,6 +34,7 @@ if ($running) {
 
 Start-Process -FilePath $pythonw -WorkingDirectory $workdir -WindowStyle Hidden -ArgumentList @(
   '-u', 'usb_relay.py', '--target', 'ws://127.0.0.1:8765', '--path', '/gadget',
+  '--ui-port', '8770',
   '--log-level', 'INFO', '--log-file', 'relay.log'
 )
 Start-Sleep -Seconds 3
