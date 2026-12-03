@@ -59,3 +59,7 @@ firmware/releases/*/*.bin
 
 # refs
 refs/
+
+# Probe runtime state: enrolled device keys must never enter history.
+tools/gadget-ws-probe/devices.json
+tools/gadget-ws-probe/sim-key.bin
