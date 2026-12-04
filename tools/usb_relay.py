@@ -11,8 +11,12 @@ carries the console log, so frames are told apart by the 0xC0 delimiter:
     type 0x02 binary    payload is audio
     type 0x03 close     no payload
     type 0x04 ping      no payload, answer with the same
-    type 0x05 hello     {"v":1,"sub":"hermes-gadget.v1","path":"/gadget"}
+    type 0x05 hello     {"v":1,"sub":"hermes-gadget.v1","path":"/gadget","device-id":"aa:bb:.."}
     type 0x06 hello_ack {"ok":1} or {"ok":0,"err":"..."}
+
+Point it at xiaozhi-server with ``--target ws://127.0.0.1:8000``; the board's hello
+then carries ``/xiaozhi/v1/`` and its MAC, the relay appends ``?device-id=`` and sends
+no subprotocol (xiaozhi-server speaks neither).
 
 Run on Windows (it needs the COM port):
 
@@ -32,6 +36,7 @@ import signal
 import subprocess
 import sys
 import time
+from urllib.parse import quote
 
 LOG = logging.getLogger("relay")
 
@@ -342,9 +347,21 @@ class Relay:
 
         if not self.hello:
             return False
+        if self.ws is not None and getattr(self.ws, "state", None) is not None and self.ws.state.name == "OPEN":
+            # The board re-opens the audio channel without replugging; acknowledge without
+            # leaving a second websocket behind.
+            await self.write_frame(T_HELLO_ACK, b'{"ok":1}')
+            return True
         path = self.hello.get("path") or self.args.path
-        sub = self.hello.get("sub") or SUB_DEFAULT
+        device_id = self.hello.get("device-id") or self.args.device_id
         url = self.args.target.rstrip("/") + path
+        if device_id:
+            # xiaozhi-server has no device registry table: addressing a board means telling
+            # it who is talking on every connection.
+            url += ("&" if "?" in url else "?") + "device-id=" + quote(str(device_id), safe="")
+        # A websocket subprotocol is a Hermes gadget thing; xiaozhi-server rejects nothing
+        # but does not speak it either, so only send one when the device asked for it.
+        sub = self.hello.get("sub") or self.args.sub
         # A gateway restart takes the plugin off 8765 for half a minute or more, and the board
         # cannot retry on its own: giving up after 6 s left it offline until someone replugged
         # the USB cable. Keep trying across a whole restart.
@@ -353,10 +370,14 @@ class Relay:
         while time.monotonic() < deadline:
             attempt += 1
             try:
-                self.ws = await connect(
-                    url, subprotocols=[sub],  # type: ignore[arg-type]  # websockets types this as Subprotocol
-                    max_size=None, ping_interval=None, open_timeout=10)
-                LOG.info("ws %s connected (subprotocol %s)", url, self.ws.subprotocol)
+                if sub:
+                    self.ws = await connect(url, subprotocols=[sub], max_size=None,
+                                            ping_interval=None, open_timeout=10)
+                else:
+                    self.ws = await connect(url, max_size=None, ping_interval=None,
+                                            open_timeout=10)
+                LOG.info("ws %s connected%s", url,
+                         f" (subprotocol {self.ws.subprotocol})" if self.ws.subprotocol else "")
                 self.last_rx = self.last_tx = time.monotonic()
                 await self.write_frame(T_HELLO_ACK, b'{"ok":1}')
                 return True
@@ -556,6 +577,8 @@ def parse_args(argv=None):
     parser.add_argument("--pid", type=lambda s: int(s, 0), default=0x1001)
     parser.add_argument("--target", default="ws://127.0.0.1:8765", help="plugin base URL")
     parser.add_argument("--path", default=WS_PATH_DEFAULT, help="path to ask for when the device sends none")
+    parser.add_argument("--device-id", help="device id to append as ?device-id= when the device hello has none")
+    parser.add_argument("--sub", help="websocket subprotocol; default: only when the device asks for one")
     parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     parser.add_argument("--log-file", help="also write the log here")
     parser.add_argument("--reset", dest="reset", action="store_true",
