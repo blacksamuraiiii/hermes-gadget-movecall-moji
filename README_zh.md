@@ -7,14 +7,37 @@
 上游英文文档见 [README.md](README.md) 与 [docs/](docs/)；逐条改动见 [CHANGELOG.md](CHANGELOG.md)；
 设计、决策与实测记录在 [notes/](notes/README.md)。
 
+> **本项目已收尾（2026-12-07）。** 终版是纯表情线 `moji-emoji-v2.1`（2026-11-20），此后不再新增功能。
+> 后续开发转到 [Xiaozhi-Reminder-Moji](https://github.com/blacksamuraiiii/Xiaozhi-Reminder-Moji)：
+> 板子、表情和醒着的经验沿用，助手换成 [xiaozhi-esp32](https://github.com/78/xiaozhi-esp32) 固件 +
+> 自建 xiaozhi-server 中台，relay 连同残链踢醒补丁整段收编过去（本仓 `feat/xiaozhi-relay` 分支，未合 `main`）。
+> 本仓保留为 Hermes Gadget 线的完整存档与回滚点：`main` 停在 2026-11-20 的 `moji-emoji-v2.1`。
+
 ---
 
 ## 一、版本更新记录
 
+### moji-emoji-v2.1 · 最新测试版（纯表情线；固件 `PROJECT_VER` 仍随上游写 `0.6.0`）
+
+纯表情线是本项目的终点形态：屏上去掉机器人头、卡片和所有文字，只剩 20 态小墨的脸（`emoji_face.cpp`
+用 Canvas 几何直绘，不嵌 GIF、不编字表）；唤醒词、USB 直链、提醒桥全部保留，`caps.face = "emoji"`。
+三版关系：v1 去文字、v2 吸收上游 0.6.0 并把渲染收回上游那套、v2.1 是上机修订。
+
+- **提醒既出声也出脸**：授权 / 选择 / 完成先播 cue 再出脸（傻 / 震惊 / 兴奋）；cue 以 `audio.start` 的
+  `notice: true` 下发，固件不进 `Responding`，播放期间不切声波脸。
+- **唤醒应答回 Happy（摇沙锤）**，「我在」播完立刻进聆听脸；`done_cue` 只在真回复播完时点亮。
+- **唤醒词只注册 `CONFIG_HG_WAKE_CMD0/1` 两条**，不再连带 esp-sr 自带的 150+ 条中文家居词。
+- **relay 随 gateway 起停**在 0.6 合并时被整段冲掉，本版回植；`relay_watch` 默认关。
+- 20 态表情表、优先级与心情标签 `[mood:name]` 见 [README_emoji.md](README_emoji.md)。
+
+资产与刷法见 [GitHub Release `moji-emoji-v2.1`](https://github.com/blacksamuraiiii/hermes-gadget-movecall-moji/releases/tag/moji-emoji-v2.1)：
+首刷全量五段，已在同分区表上时只写 `app.bin` 到 `0x20000`。仓库 `firmware/releases/` 只存到 v0.3。
+
 ### moji-0.3 · 正式版（固件 `0.3.0`，GitHub Release `moji-0.3`）
 
-`hermes gadget update <设备> --latest` 可直接升到这一版：分区表未动，0.2 → 0.3 只换 app 槽。
-唤醒阈值仍是默认 0.20，三档标定待补。资产与刷法见 [firmware/releases/v0.3/](firmware/releases/v0.3/README.md)。
+`hermes gadget update <设备> --latest` 认的是上游 release，fork 的包不在其中，要按 Release 资产手刷；
+分区表未动，0.2 → 0.3 只换 app 槽。唤醒阈值仍是默认 0.20，三档标定没做（项目收尾，不再补）。
+资产与刷法见 [firmware/releases/v0.3/](firmware/releases/v0.3/README.md)。
 
 **显示（本轮收口）**
 
@@ -56,23 +79,11 @@
 
 **还没做**：阈值标定（现用默认 0.20）、E2/E3/E7 的真机对话记录、B5 的失败注入实测。
 
-### moji-0.2 · 已发布（tag `moji-0.2`）
+### 早期版本
 
-- **语音唤醒打通**：esp-sr MultiNet5（`mn5q8_cn`，模型在 4 MB 的 `model` 分区），两条命令词
-  `ni hao xiao mo`（你好小墨）/ `xiao mo xiao mo`（小墨小墨）；codec 24 kHz → `rate_cvt` 16 kHz → 单麦 AFE → MultiNet。
-- **「我在」提示音**：命中后先发 `wake.hit`、亮屏，宿主播 `wake.wav`（1.22 s），**播完**才开录音——
-  单麦无 AEC，边播边录会把提示音自己录进去。
-- **分区表变更**：app 涨到 2.1 MB 撑破旧槽，两个 ota 槽放大到 `0x3e0000`、`model` 上移到 `0x800000`；
-  **从 0.1 升级必须整片刷一次**，之后 OTA 才继续可用。
-- **中文点阵字库**：Fusion Pixel 12px（GB2312 一级 3755 字 + 6×12 ASCII），汉字占 2 列，240 圆屏上是 26 列 × 5 行。
-- **提醒桥**：`approval` / `clarify` / `done` 三类钩子 → cue + 卡片，不起回合、不调 STT/TTS。
-- relay 生命周期挂到 gateway：`connect()` 拉起、`disconnect()` 停下，Windows 侧 `pythonw.exe` 无窗口。
-
-### moji-0.1 · 已发布（tag `moji-0.1`）
-
-- USB 线直连：板子原生 USB Serial/JTAG → `tools/usb_relay.py` → gateway 内 hub（`127.0.0.1:8765/gadget`），
-  跳过 Wi-Fi 配网。回 Wi-Fi 只需注释掉 `CONFIG_HG_LINK_USB_SERIAL` 重编，代码不用改。
-- 三类提醒 + 消息网关 + 屏幕卡片（英文 5×7 字形，26 列 × 10 行）。
+0.1 打通 USB 直链、三类提醒与英文卡片（5×7 字形，26 列 × 10 行）；0.2 唤醒词上机（MultiNet5 `mn5q8_cn`）、
+「我在」提示音、中文点阵字库，并把分区表放大——从 0.1 升级必须整片刷一次，之后才回到 app 单刷。
+两版的逐条改动见 [CHANGELOG.md](CHANGELOG.md)。
 
 ### 与上游的关系（为什么 GitHub 显示「落后 284」）
 
@@ -80,6 +91,7 @@
 所以「284 commits behind」是分叉深度，不是漏同步：已评估到 upstream `24d21a9`（2026-10-29）。
 与共享层相关、可能值得移植的只有 `f481640` + `2075171` + `ea205f4`（播报缓冲 + 插件提前量，USB 直链收益有限）；
 其余是彩色脸/帧图、camera PNG、Tailscale、PSRAM TCP 窗口，Skip 理由都在 `CHANGELOG.md`。
+项目已收尾，不再跟进上游。
 
 ---
 
@@ -88,8 +100,11 @@
 ### 0. 前提
 
 - Windows 侧，板子走 USB-C 数据线；WSL 里跑 gateway。
-- 固件与 `srmodels.bin` 在 [firmware/releases/](firmware/releases/)；0.3 用 `v0.3/`。
-- relay 占着 COM5，刷前先停：`powershell -NoProfile -ExecutionPolicy Bypass -File tools\relay_stop.ps1`。
+- 固件与 `srmodels.bin`：0.3 用 [firmware/releases/v0.3/](firmware/releases/v0.3/)；终版纯表情线用
+  [GitHub Release `moji-emoji-v2.1`](https://github.com/blacksamuraiiii/hermes-gadget-movecall-moji/releases/tag/moji-emoji-v2.1)
+  的资产（仓库内 `firmware/releases/` 只存到 v0.3）。
+- relay 占着 COM5，刷前先停：`powershell -NoProfile -ExecutionPolicy Bypass -File tools\relay_stop.ps1`
+  或双击根目录 `stop.bat`。
 
 ### 1. 刷固件
 
