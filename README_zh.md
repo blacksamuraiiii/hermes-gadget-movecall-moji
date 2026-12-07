@@ -7,20 +7,22 @@
 上游英文文档见 [README.md](README.md) 与 [docs/](docs/)；逐条改动见 [CHANGELOG.md](CHANGELOG.md)；
 设计、决策与实测记录在 [notes/](notes/README.md)。
 
-> **本项目已收尾（2026-12-07）。** 终版是纯表情线 `moji-emoji-v2.1`（2026-11-20），此后不再新增功能。
-> 后续开发转到 [Xiaozhi-Reminder-Moji](https://github.com/blacksamuraiiii/Xiaozhi-Reminder-Moji)：
-> 板子、表情和醒着的经验沿用，助手换成 [xiaozhi-esp32](https://github.com/78/xiaozhi-esp32) 固件 +
-> 自建 xiaozhi-server 中台，relay 连同残链踢醒补丁整段收编过去（本仓 `feat/xiaozhi-relay` 分支，未合 `main`）。
-> 本仓保留为 Hermes Gadget 线的完整存档与回滚点：`main` 停在 2026-11-20 的 `moji-emoji-v2.1`。
+> **本项目已锁定收尾（2026-12-07）。** 最终交付两套固件，`main` 停在 2026-11-20 的 `moji-emoji-v2.1`：
+> ① **文字版**——小机器人脸 + 中文 CJK 字库 + 卡片，tag `moji-0.3`；
+> ② **纯表情版**——20 态小墨的脸，无文字无卡片，tag `moji-emoji-v2.1`。
+> 纯表情的 28 张（小智规范命名）在 `feat/emoji-xiaozhi-28` 分支，项目锁定后不并入 `main`。
+> 后续开发 → [Xiaozhi-Reminder-Moji](https://github.com/blacksamuraiiii/Xiaozhi-Reminder-Moji)：板子与表情沿用，
+> 助手换成 [xiaozhi-esp32](https://github.com/78/xiaozhi-esp32) 固件 + 自建 xiaozhi-server 中台，
+> relay 连同残链踢醒补丁整段收编过去（本仓 `feat/xiaozhi-relay` 分支，同样不并 `main`）。
 
 ---
 
-## 一、版本更新记录
+## 一、最终交付：两套固件与版本记录
 
-### moji-emoji-v2.1 · 最新测试版（纯表情线；固件 `PROJECT_VER` 仍随上游写 `0.6.0`）
+### 纯表情版 · `moji-emoji-v2.1`（20 态；固件 `PROJECT_VER` 仍随上游写 `0.6.0`）
 
-纯表情线是本项目的终点形态：屏上去掉机器人头、卡片和所有文字，只剩 20 态小墨的脸（`emoji_face.cpp`
-用 Canvas 几何直绘，不嵌 GIF、不编字表）；唤醒词、USB 直链、提醒桥全部保留，`caps.face = "emoji"`。
+纯表情版把屏幕上一切文字都去掉，只剩 20 态小墨的脸（`emoji_face.cpp` 用 Canvas 几何直绘，不嵌 GIF、
+不编字表）；唤醒词、USB 直链、提醒桥全部保留，`caps.face = "emoji"`。
 三版关系：v1 去文字、v2 吸收上游 0.6.0 并把渲染收回上游那套、v2.1 是上机修订。
 
 - **提醒既出声也出脸**：授权 / 选择 / 完成先播 cue 再出脸（傻 / 震惊 / 兴奋）；cue 以 `audio.start` 的
@@ -33,7 +35,13 @@
 资产与刷法见 [GitHub Release `moji-emoji-v2.1`](https://github.com/blacksamuraiiii/hermes-gadget-movecall-moji/releases/tag/moji-emoji-v2.1)：
 首刷全量五段，已在同分区表上时只写 `app.bin` 到 `0x20000`。仓库 `firmware/releases/` 只存到 v0.3。
 
-### moji-0.3 · 正式版（固件 `0.3.0`，GitHub Release `moji-0.3`）
+**28 张的那版**（小智规范命名——`sleepy` 不是 `sleeping`、`disconnected` 不是 `cancel`）在
+`feat/emoji-xiaozhi-28` 分支（`828f81b`，2026-12-03 逐张定版）：20 张旧脸沿用、8 张新脸重画，
+只出 GIF 资产与生成脚本（`assets/emoji-xiaozhi/`），没进固件渲染。项目锁定后不并入 `main`；
+这批资产已随 [Xiaozhi-Reminder-Moji](https://github.com/blacksamuraiiii/Xiaozhi-Reminder-Moji)
+使用——它的固件 assets 里就是这 28 张。
+
+### 文字版 · `moji-0.3`（小机器人脸 + 中文 CJK 字库，固件 `0.3.0`，正式版）
 
 `hermes gadget update <设备> --latest` 认的是上游 release，fork 的包不在其中，要按 Release 资产手刷；
 分区表未动，0.2 → 0.3 只换 app 槽。唤醒阈值仍是默认 0.20，三档标定没做（项目收尾，不再补）。
@@ -100,7 +108,7 @@
 ### 0. 前提
 
 - Windows 侧，板子走 USB-C 数据线；WSL 里跑 gateway。
-- 固件与 `srmodels.bin`：0.3 用 [firmware/releases/v0.3/](firmware/releases/v0.3/)；终版纯表情线用
+- 固件与 `srmodels.bin`：文字版用 [firmware/releases/v0.3/](firmware/releases/v0.3/)；纯表情版用
   [GitHub Release `moji-emoji-v2.1`](https://github.com/blacksamuraiiii/hermes-gadget-movecall-moji/releases/tag/moji-emoji-v2.1)
   的资产（仓库内 `firmware/releases/` 只存到 v0.3）。
 - relay 占着 COM5，刷前先停：`powershell -NoProfile -ExecutionPolicy Bypass -File tools\relay_stop.ps1`
