@@ -55,6 +55,9 @@ T_HELLO_ACK = 0x06
 MAX_FRAME = 16 * 1024
 PING_EVERY = 10.0
 IDLE_TIMEOUT = 30.0
+# How long a freshly opened port waits for the board's hello before telling a
+# stale-linked board the link is gone (it then re-announces every few seconds).
+STALE_LINK_NUDGE_S = 8.0
 # The board answers a bridge ping every few seconds, so this much silence means its
 # USB side has wedged (seen twice in one evening). The relay then reopens the port
 # and rescans for the device instead of waiting for someone to replug the cable.
@@ -193,6 +196,8 @@ class Relay:
         self.decoder = SlipDecoder()
         self.ws = None
         self.hello: dict | None = None
+        self._hello_since: float | None = None   # armed at every port open
+        self._nudged = False                     # stale-link nudge sent for this open
         self.last_rx = time.monotonic()
         self.last_tx = time.monotonic()
         self.last_device = time.monotonic()  # last byte read from the board
@@ -225,6 +230,12 @@ class Relay:
             time.sleep(0.3)
             self.ser.rts = False
             LOG.info("board reset; waiting for its hello")
+        # A fresh reader must earn a fresh hello: the board may still believe it
+        # is linked from a relay generation that died without forwarding a close.
+        # The watchdog nudges such a board with one T_CLOSE (see there).
+        self.hello = None
+        self._nudged = False
+        self._hello_since = time.monotonic()
 
     async def recover_serial(self, why: str) -> None:
         """Close the port, reopen it (rescans by VID:PID) and forget any half frame.
@@ -434,6 +445,15 @@ class Relay:
                 await self.ws.send(text)
         elif ftype == T_BINARY:
             LOG.debug("dev -> binary %d B", len(payload))
+            dump_path = os.environ.get("RELAY_DUMP_AUDIO")
+            if dump_path:
+                # Diagnose the uplink: length-prefixed raw Opus frames, one per device packet.
+                try:
+                    with open(dump_path, "ab") as dump_out:
+                        dump_out.write(len(payload).to_bytes(2, "big"))
+                        dump_out.write(payload)
+                except OSError as exc:
+                    LOG.warning("audio dump failed: %s", exc)
             if self.ws:
                 await self.ws.send(payload)
         elif ftype == T_PING:
@@ -476,6 +496,15 @@ class Relay:
             if self.ser is None:
                 await self.recover_serial("port missing")
                 continue
+            # A board that still thinks it is linked never re-announces, and this
+            # relay only dials after a hello - a deadlock until someone replugs.
+            # Tell it the link is gone; it unlinks and starts announcing again.
+            if (self.hello is None and self._hello_since is not None and not self._nudged
+                    and time.monotonic() - self._hello_since > STALE_LINK_NUDGE_S):
+                self._nudged = True
+                LOG.info("no hello %.0f s after open: nudging a stale-linked board",
+                         time.monotonic() - self._hello_since)
+                await self.write_frame(T_CLOSE)
             if time.monotonic() - self.last_device > DEVICE_SILENT_S:
                 LOG.warning("no bytes from the board for %.0f s: reopening the port",
                             time.monotonic() - self.last_device)
