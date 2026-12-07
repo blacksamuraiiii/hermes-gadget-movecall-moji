@@ -56,7 +56,7 @@ IDLE_TIMEOUT = 30.0
 DEVICE_SILENT_S = 60.0
 REOPEN_EVERY_S = 5.0
 # A port that stays missing is usually not a flapping cable: the board is unplugged, or Windows
-# has stopped the port altogether (device code 43 — see README_zh.md). Retrying every 5 s forever
+# has stopped the port altogether (device code 43 — see README.md). Retrying every 5 s forever
 # floods the log and keeps poking the USB hub, so each failure doubles the wait up to REOPEN_MAX_S.
 REOPEN_MAX_S = 60.0
 # After this long with no port at all, say once what the fix is: a hand on the cable, not a retry.
@@ -281,7 +281,7 @@ class Relay:
             self.port_missing_hinted = True
             LOG.warning("no board on the bus for %.0f s: if the cable is connected, Windows may have "
                         "stopped the port (device code 43) - unplug the hub's upstream cable for 3 s, "
-                        "or see the USB section of README_zh.md", missing)
+                        "or see the USB section of README.md", missing)
         if not self.pnp_snapshot_taken and missing >= PNP_SNAPSHOT_S:
             self.pnp_snapshot_taken = True
             self.capture_pnp_snapshot(missing)
